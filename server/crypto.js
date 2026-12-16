@@ -9,15 +9,20 @@ function getEncryptionKey() {
 
   let secret = process.env.ENCRYPTION_KEY || process.env.APP_PASSWORD || '';
   if (!secret) {
-    // Local fallback key stored in data/.secret.key (never committed)
-    const dataDir = path.resolve(process.cwd(), 'data');
-    const keyFile = path.join(dataDir, '.secret.key');
-    if (fs.existsSync(keyFile)) {
-      secret = fs.readFileSync(keyFile, 'utf8').trim();
+    if (process.env.VERCEL) {
+      // /var/task is read-only on Vercel; derive from Turso token or project ID if ENCRYPTION_KEY is unset
+      secret = process.env.TURSO_AUTH_TOKEN || process.env.VERCEL_PROJECT_ID || 'vercel-default-session-key';
     } else {
-      if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-      secret = crypto.randomBytes(32).toString('hex');
-      fs.writeFileSync(keyFile, secret, { mode: 0o600 });
+      // Local fallback key stored in data/.secret.key (never committed)
+      const dataDir = path.resolve(process.cwd(), 'data');
+      const keyFile = path.join(dataDir, '.secret.key');
+      if (fs.existsSync(keyFile)) {
+        secret = fs.readFileSync(keyFile, 'utf8').trim();
+      } else {
+        if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+        secret = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(keyFile, secret, { mode: 0o600 });
+      }
     }
   }
 

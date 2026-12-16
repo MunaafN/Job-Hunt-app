@@ -9,7 +9,7 @@ const tursoToken = process.env.TURSO_AUTH_TOKEN;
 
 let dbUrl = tursoUrl;
 if (!dbUrl) {
-  const dataDir = path.resolve(process.cwd(), 'data');
+  const dataDir = process.env.VERCEL ? '/tmp' : path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }

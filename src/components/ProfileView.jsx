@@ -29,9 +29,15 @@ export function ProfileView({ profileData, onProfileUpdated, onClearResume }) {
 
     try {
       const res = await fetch('/api/resume/upload', { method: 'POST', body: fd });
-      const data = await res.json();
+      const raw = await res.text();
+      let data = {};
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        data = { error: `Server returned HTTP ${res.status}. Please check file size (max 4 MB) and server logs.` };
+      }
       if (!res.ok) {
-        setFeedback({ type: 'error', text: data.error || 'Resume upload failed.' });
+        setFeedback({ type: 'error', text: data.error || `Resume upload failed (HTTP ${res.status}).` });
       } else {
         setFeedback({
           type: 'success',
@@ -39,8 +45,8 @@ export function ProfileView({ profileData, onProfileUpdated, onClearResume }) {
         });
         onProfileUpdated(data);
       }
-    } catch {
-      setFeedback({ type: 'error', text: 'Network error while uploading resume.' });
+    } catch (err) {
+      setFeedback({ type: 'error', text: `Network error while uploading resume: ${err?.message || 'Could not reach server.'}` });
     } finally {
       setUploading(false);
       e.target.value = '';

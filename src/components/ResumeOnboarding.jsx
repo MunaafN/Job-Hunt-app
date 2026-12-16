@@ -22,14 +22,20 @@ export function ResumeOnboarding({ initialProfile, onCompleted }) {
 
     try {
       const res = await fetch('/api/resume/upload', { method: 'POST', body: fd });
-      const data = await res.json();
+      const raw = await res.text();
+      let data = {};
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        data = { error: `Server returned HTTP ${res.status}. Please check file size (max 4 MB) and server logs.` };
+      }
       if (!res.ok) {
-        setError(data.error || 'Could not extract text from this file.');
+        setError(data.error || `Upload failed (HTTP ${res.status}).`);
       } else {
         onCompleted(data);
       }
-    } catch {
-      setError('Network error while uploading resume.');
+    } catch (err) {
+      setError(`Network error while uploading resume: ${err?.message || 'Could not reach server.'}`);
     } finally {
       setUploading(false);
     }
