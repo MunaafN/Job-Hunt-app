@@ -58,6 +58,22 @@ export function timingSafeCompare(a, b) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
+export function signSessionId(sessionId) {
+  const key = getEncryptionKey();
+  const sig = crypto.createHmac('sha256', key).update(String(sessionId)).digest('base64url');
+  return `${sessionId}.${sig}`;
+}
+
+export function verifySessionId(signedValue) {
+  if (!signedValue || typeof signedValue !== 'string') return null;
+  const idx = signedValue.lastIndexOf('.');
+  if (idx <= 0) return null;
+  const sid = signedValue.slice(0, idx);
+  const expected = signSessionId(sid);
+  if (!timingSafeCompare(signedValue, expected)) return null;
+  return sid;
+}
+
 export function verifyResumeMagicBytes(buffer, filename = '', mime = '') {
   if (!buffer || buffer.length < 4) return { ok: false, reason: 'File is empty or corrupted.' };
   const lower = String(filename).toLowerCase();

@@ -9,14 +9,23 @@ import {
   dbRun,
   initDatabase,
   getStoredProfile,
-  saveStoredProfile,
-  markOnboardingCompleted,
-  clearStoredProfile,
+  getSessionProfile,
+  saveSessionProfile,
+  markSessionOnboardingCompleted,
+  clearSessionProfile,
+  getSessionJobStates,
+  upsertSessionJobState,
   rowToJob,
   computeDedupKey,
   extractSourceJobId,
 } from './db.js';
-import { encryptText, timingSafeCompare, verifyResumeMagicBytes } from './crypto.js';
+import {
+  encryptText,
+  timingSafeCompare,
+  verifyResumeMagicBytes,
+  signSessionId,
+  verifySessionId,
+} from './crypto.js';
 import { validateJobUrl, isPublicHttpUrl } from './validator.js';
 import { evaluateJobMatch, buildTailoredDraft } from './matcher.js';
 import { extractResumeText, parseProfileFromResumeText } from './resume.js';
@@ -204,13 +213,65 @@ const ALLOWED_STATUSES = new Set([
   'Excluded',
 ]);
 
+// Assign or verify per-visitor signed session cookie (jh_uid) so each user's resume & actions stay isolated
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health' || req.path.startsWith('/cron/')) {
+    return next();
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  let sid = verifySessionId(cookies.jh_uid);
+  if (!sid) {
+    sid = crypto.randomUUID();
+    const signed = signSessionId(sid);
+    res.setHeader(
+      'Set-Cookie',
+      `jh_uid=${encodeURIComponent(signed)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${
+        process.env.VERCEL ? '; Secure' : ''
+      }`
+    );
+  }
+  req.sessionId = sid;
+  next();
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, refreshing: isRefreshRunning(), vercel: Boolean(process.env.VERCEL) });
 });
 
-app.get('/api/jobs', async (_req, res) => {
+app.get('/api/jobs', async (req, res) => {
   const rows = await dbAll('SELECT * FROM jobs ORDER BY match_score DESC, updated_at DESC');
-  res.json({ jobs: rows.map(rowToJob) });
+  const sessionStates = await getSessionJobStates(req.sessionId);
+  const userProf = await getSessionProfile(req.sessionId);
+  const hasPersonalProfile =
+    userProf.resumeSource === 'uploaded' || userProf.resumeSource === 'manual';
+
+  const result = rows.map((r) => {
+    const job = rowToJob(r);
+    const st = sessionStates.get(job.id);
+
+    if (hasPersonalProfile) {
+      const evalRes = evaluateJobMatch(job, userProf.profile);
+      job.matchScore = evalRes.matchScore;
+      job.scoreBreakdown = evalRes.scoreBreakdown;
+      job.matchEvidence = evalRes.matchEvidence;
+      job.resumeGaps = evalRes.resumeGaps;
+      if (!st?.draft_json) {
+        job.draft = evalRes.matchScore >= 70 ? buildTailoredDraft(job, userProf.profile, evalRes) : null;
+      }
+    }
+
+    if (st) {
+      if (st.status) job.status = st.status;
+      if (st.applied_at !== null && st.applied_at !== undefined) job.appliedAt = st.applied_at;
+      if (st.notes !== null && st.notes !== undefined) job.notes = st.notes;
+      if (st.reason_excluded !== null && st.reason_excluded !== undefined) job.reasonExcluded = st.reason_excluded;
+      if (st.draft_json) job.draft = JSON.parse(st.draft_json);
+    }
+    return job;
+  });
+
+  result.sort((a, b) => b.matchScore - a.matchScore);
+  res.json({ jobs: result });
 });
 
 app.get('/api/jobs/:id/audit', async (req, res) => {
@@ -392,9 +453,11 @@ app.patch('/api/jobs/:id', async (req, res) => {
   if (!row) return res.status(404).json({ error: 'Job not found' });
 
   const job = rowToJob(row);
+  const sessionStates = await getSessionJobStates(req.sessionId);
+  const curState = sessionStates.get(job.id);
   const { status, notes, appliedAt, coverNote, reasonExcluded } = req.body || {};
 
-  let nextStatus = job.status;
+  let nextStatus = curState?.status || job.status;
   if (status !== undefined) {
     if (!ALLOWED_STATUSES.has(status)) {
       return res.status(400).json({ error: 'Invalid status value.' });
@@ -402,37 +465,36 @@ app.patch('/api/jobs/:id', async (req, res) => {
     nextStatus = status;
   }
 
-  let nextAppliedAt = job.appliedAt;
+  let nextAppliedAt = curState?.applied_at ?? job.appliedAt;
   if (appliedAt !== undefined) nextAppliedAt = appliedAt;
   else if (nextStatus === 'Applied' && !nextAppliedAt) nextAppliedAt = new Date().toISOString().slice(0, 10);
 
-  let nextDraft = job.draft;
+  let nextDraft = curState?.draft_json ? JSON.parse(curState.draft_json) : job.draft;
   if (coverNote !== undefined) {
-    nextDraft = { ...(job.draft || {}), coverNote: String(coverNote) };
+    nextDraft = { ...(nextDraft || {}), coverNote: String(coverNote) };
   }
 
-  const now = new Date().toISOString();
-  await dbRun(
-    `UPDATE jobs SET
-      status = ?,
-      notes = ?,
-      applied_at = ?,
-      reason_excluded = ?,
-      draft_json = ?,
-      updated_at = ?
-    WHERE id = ?`,
-    [
-      nextStatus,
-      notes !== undefined ? String(notes) : job.notes,
-      nextAppliedAt,
-      reasonExcluded !== undefined ? String(reasonExcluded) : job.reasonExcluded,
-      nextDraft ? JSON.stringify(nextDraft) : null,
-      now,
-      job.id,
-    ]
-  );
+  const nextNotes = notes !== undefined ? String(notes) : curState?.notes ?? job.notes;
+  const nextExcluded = reasonExcluded !== undefined ? String(reasonExcluded) : curState?.reason_excluded ?? job.reasonExcluded;
 
-  res.json({ job: rowToJob(await dbGet('SELECT * FROM jobs WHERE id = ?', [job.id])) });
+  await upsertSessionJobState(req.sessionId, job.id, {
+    status: nextStatus,
+    notes: nextNotes,
+    appliedAt: nextAppliedAt,
+    reasonExcluded: nextExcluded,
+    draftJson: nextDraft ? JSON.stringify(nextDraft) : null,
+  });
+
+  res.json({
+    job: {
+      ...job,
+      status: nextStatus,
+      notes: nextNotes,
+      appliedAt: nextAppliedAt,
+      reasonExcluded: nextExcluded,
+      draft: nextDraft,
+    },
+  });
 });
 
 app.post('/api/jobs/:id/recheck', async (req, res) => {
@@ -450,13 +512,14 @@ app.post('/api/jobs/:id/draft', async (req, res) => {
   if (!row) return res.status(404).json({ error: 'Job not found' });
 
   const job = rowToJob(row);
-  const { profile } = await getStoredProfile();
+  const { profile } = await getSessionProfile(req.sessionId);
   const evalRes = evaluateJobMatch(job, profile);
   const draft = buildTailoredDraft(job, profile, evalRes);
 
-  const now = new Date().toISOString();
-  await dbRun('UPDATE jobs SET draft_json = ?, updated_at = ? WHERE id = ?', [JSON.stringify(draft), now, job.id]);
-  res.json({ job: rowToJob(await dbGet('SELECT * FROM jobs WHERE id = ?', [job.id])) });
+  await upsertSessionJobState(req.sessionId, job.id, {
+    draftJson: JSON.stringify(draft),
+  });
+  res.json({ job: { ...job, draft } });
 });
 
 app.get('/api/sources', async (_req, res) => {
@@ -547,8 +610,8 @@ app.put('/api/settings/schedule', async (req, res) => {
   });
 });
 
-app.get('/api/profile', async (_req, res) => {
-  const data = await getStoredProfile();
+app.get('/api/profile', async (req, res) => {
+  const data = await getSessionProfile(req.sessionId);
   res.json({
     profile: data.profile,
     resumeFilename: data.resumeFilename,
@@ -585,21 +648,17 @@ async function rescoreAllJobs(profile) {
 }
 
 app.put('/api/profile', async (req, res) => {
-  const { profile, rerunMatching } = req.body || {};
+  const { profile } = req.body || {};
   if (!profile || typeof profile !== 'object') {
     return res.status(400).json({ error: 'Invalid profile payload.' });
   }
-  const now = await saveStoredProfile(profile, { source: 'manual' });
-
-  if (rerunMatching !== false) {
-    await rescoreAllJobs(profile);
-  }
+  const now = await saveSessionProfile(req.sessionId, profile, { source: 'manual' });
 
   res.json({ profile, resumeProcessedAt: now, resumeSource: 'manual', onboardingCompleted: true });
 });
 
-app.post('/api/profile/onboarding-skip', async (_req, res) => {
-  await markOnboardingCompleted();
+app.post('/api/profile/onboarding-skip', async (req, res) => {
+  await markSessionOnboardingCompleted(req.sessionId);
   res.json({ ok: true, onboardingCompleted: true });
 });
 
@@ -614,16 +673,14 @@ app.post('/api/resume/upload', upload.single('resume'), async (req, res) => {
     }
 
     const rawText = await extractResumeText(req.file.buffer, req.file.originalname, req.file.mimetype);
-    const { profile: curProfile } = await getStoredProfile();
+    const { profile: curProfile } = await getSessionProfile(req.sessionId);
     const extractedProfile = parseProfileFromResumeText(rawText, curProfile);
 
-    const now = await saveStoredProfile(extractedProfile, {
+    const now = await saveSessionProfile(req.sessionId, extractedProfile, {
       filename: req.file.originalname,
       mime: req.file.mimetype,
       source: 'uploaded',
     });
-
-    await rescoreAllJobs(extractedProfile);
 
     res.json({
       profile: extractedProfile,
@@ -639,9 +696,9 @@ app.post('/api/resume/upload', upload.single('resume'), async (req, res) => {
   }
 });
 
-app.delete('/api/profile/resume', async (_req, res) => {
+app.delete('/api/profile/resume', async (req, res) => {
   try {
-    const clearedProfile = await clearStoredProfile();
+    const clearedProfile = await clearSessionProfile(req.sessionId);
     res.json({
       ok: true,
       profile: clearedProfile,

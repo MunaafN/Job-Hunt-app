@@ -144,6 +144,29 @@ export function initDatabase() {
           last_scrape_status TEXT,
           last_scrape_note TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS user_profiles (
+          session_id TEXT PRIMARY KEY,
+          profile_json TEXT NOT NULL,
+          resume_filename TEXT,
+          resume_mime TEXT,
+          resume_processed_at TEXT,
+          resume_source TEXT NOT NULL DEFAULT 'none',
+          onboarding_completed INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_job_state (
+          session_id TEXT NOT NULL,
+          job_id TEXT NOT NULL,
+          status TEXT,
+          applied_at TEXT,
+          notes TEXT,
+          reason_excluded TEXT,
+          draft_json TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, job_id)
+        );
       `);
 
       // Safe migrations
@@ -387,6 +410,129 @@ export async function saveStoredProfile(profile, { filename = null, mime = null,
 
 export async function markOnboardingCompleted() {
   await dbRun('UPDATE profile SET onboarding_completed = 1 WHERE id = 1');
+}
+
+export function createEmptyProfile() {
+  return {
+    name: '',
+    degree: '',
+    university: '',
+    graduation: '',
+    cgpa: '',
+    currentLocation: '',
+    preferredLocations: ['Remote (India)', 'Bengaluru'],
+    email: '',
+    phone: '',
+    linkedin: '',
+    github: '',
+    experience: [],
+    projects: [],
+    skills: {},
+    targetRoles: [],
+  };
+}
+
+export async function getSessionProfile(sessionId) {
+  if (!sessionId) return getStoredProfile();
+  const row = await dbGet('SELECT * FROM user_profiles WHERE session_id = ?', [sessionId]);
+  if (!row) {
+    return {
+      profile: createEmptyProfile(),
+      resumeFilename: null,
+      resumeMime: null,
+      resumeProcessedAt: null,
+      resumeSource: 'none',
+      onboardingCompleted: false,
+    };
+  }
+  const raw = decryptText(row.profile_json);
+  return {
+    profile: raw ? JSON.parse(raw) : createEmptyProfile(),
+    resumeFilename: row.resume_filename,
+    resumeMime: row.resume_mime,
+    resumeProcessedAt: row.resume_processed_at,
+    resumeSource: row.resume_source,
+    onboardingCompleted: Boolean(row.onboarding_completed),
+  };
+}
+
+export async function saveSessionProfile(sessionId, profile, { filename = null, mime = null, source = 'manual' } = {}) {
+  const now = new Date().toISOString();
+  const existing = await dbGet('SELECT resume_filename, resume_mime FROM user_profiles WHERE session_id = ?', [sessionId]);
+  await dbRun(
+    `INSERT INTO user_profiles (session_id, profile_json, resume_filename, resume_mime, resume_processed_at, resume_source, onboarding_completed, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(session_id) DO UPDATE SET
+       profile_json = excluded.profile_json,
+       resume_filename = COALESCE(excluded.resume_filename, user_profiles.resume_filename),
+       resume_mime = COALESCE(excluded.resume_mime, user_profiles.resume_mime),
+       resume_processed_at = excluded.resume_processed_at,
+       resume_source = excluded.resume_source,
+       onboarding_completed = 1,
+       updated_at = excluded.updated_at`,
+    [
+      sessionId,
+      encryptText(JSON.stringify(profile)),
+      filename ?? existing?.resume_filename ?? null,
+      mime ?? existing?.resume_mime ?? null,
+      now,
+      source,
+      now,
+    ]
+  );
+  return now;
+}
+
+export async function markSessionOnboardingCompleted(sessionId) {
+  const now = new Date().toISOString();
+  const existing = await dbGet('SELECT session_id FROM user_profiles WHERE session_id = ?', [sessionId]);
+  if (!existing) {
+    await dbRun(
+      `INSERT INTO user_profiles (session_id, profile_json, resume_source, onboarding_completed, updated_at)
+       VALUES (?, ?, 'skipped', 1, ?)`,
+      [sessionId, encryptText(JSON.stringify(createEmptyProfile())), now]
+    );
+  } else {
+    await dbRun('UPDATE user_profiles SET onboarding_completed = 1, updated_at = ? WHERE session_id = ?', [now, sessionId]);
+  }
+}
+
+export async function clearSessionProfile(sessionId) {
+  await dbRun('DELETE FROM user_profiles WHERE session_id = ?', [sessionId]);
+  await dbRun('DELETE FROM user_job_state WHERE session_id = ?', [sessionId]);
+  return createEmptyProfile();
+}
+
+export async function getSessionJobStates(sessionId) {
+  if (!sessionId) return new Map();
+  const rows = await dbAll('SELECT * FROM user_job_state WHERE session_id = ?', [sessionId]);
+  return new Map(rows.map((r) => [r.job_id, r]));
+}
+
+export async function upsertSessionJobState(sessionId, jobId, patch) {
+  const now = new Date().toISOString();
+  const cur = await dbGet('SELECT * FROM user_job_state WHERE session_id = ? AND job_id = ?', [sessionId, jobId]);
+  await dbRun(
+    `INSERT INTO user_job_state (session_id, job_id, status, applied_at, notes, reason_excluded, draft_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_id, job_id) DO UPDATE SET
+       status = excluded.status,
+       applied_at = excluded.applied_at,
+       notes = excluded.notes,
+       reason_excluded = excluded.reason_excluded,
+       draft_json = excluded.draft_json,
+       updated_at = excluded.updated_at`,
+    [
+      sessionId,
+      jobId,
+      patch.status !== undefined ? patch.status : cur?.status ?? null,
+      patch.appliedAt !== undefined ? patch.appliedAt : cur?.applied_at ?? null,
+      patch.notes !== undefined ? patch.notes : cur?.notes ?? null,
+      patch.reasonExcluded !== undefined ? patch.reasonExcluded : cur?.reason_excluded ?? null,
+      patch.draftJson !== undefined ? patch.draftJson : cur?.draft_json ?? null,
+      now,
+    ]
+  );
 }
 
 export async function clearStoredProfile() {
