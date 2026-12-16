@@ -1,4 +1,4 @@
-import { PDFParse } from 'pdf-parse';
+import { extractText } from 'unpdf';
 import mammoth from 'mammoth';
 
 const SKILL_CATALOG = {
@@ -27,22 +27,17 @@ export async function extractResumeText(buffer, originalName, mimeType) {
   const lower = String(originalName || '').toLowerCase();
 
   if (lower.endsWith('.pdf') || mimeType === 'application/pdf') {
-    const parser = new PDFParse({ data: buffer });
-    try {
-      const result = await parser.getText();
-      const text = typeof result === 'string' ? result : result?.text || '';
-      const cleaned = text.replace(/\s+/g, ' ').trim();
-      if (cleaned.length < 40) {
-        const err = new Error(
-          'This PDF appears to be scanned or image-based (almost no selectable text found). Please upload a text-based PDF or DOCX, or enter your profile details manually.'
-        );
-        err.code = 'SCANNED_PDF';
-        throw err;
-      }
-      return text;
-    } finally {
-      await parser.destroy().catch(() => {});
+    const result = await extractText(new Uint8Array(buffer), { mergePages: true });
+    const text = Array.isArray(result?.text) ? result.text.join('\n') : result?.text || '';
+    const cleaned = text.replace(/\s+/g, ' ').trim();
+    if (cleaned.length < 40) {
+      const err = new Error(
+        'This PDF appears to be scanned or image-based (almost no selectable text found). Please upload a text-based PDF or DOCX, or enter your profile details manually.'
+      );
+      err.code = 'SCANNED_PDF';
+      throw err;
     }
+    return text;
   }
 
   if (
